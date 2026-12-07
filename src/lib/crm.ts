@@ -23,6 +23,8 @@ export interface LeadGroup {
   slug: string;
   color?: string | null;
   isActive: boolean;
+  /** Leads in a periodic group are kept on a monthly 15th follow-up cycle by the database. */
+  isPeriodic?: boolean;
   createdAt: string;
   updatedAt: string;
 }

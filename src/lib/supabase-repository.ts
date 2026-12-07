@@ -88,6 +88,7 @@ type SupabaseLeadGroupRecord = {
   slug?: string | null;
   color?: string | null;
   is_active?: boolean | null;
+  is_periodic?: boolean | null;
   created_at?: string;
   updated_at?: string;
 };
@@ -200,6 +201,7 @@ function mapSupabaseLeadGroupToLeadGroup(record: SupabaseLeadGroupRecord): LeadG
     slug: record.slug?.trim() || slugifyLeadGroupName(record.name ?? "group"),
     color: record.color ?? null,
     isActive: record.is_active ?? true,
+    isPeriodic: record.is_periodic ?? false,
     createdAt: record.created_at ?? new Date().toISOString(),
     updatedAt: record.updated_at ?? record.created_at ?? new Date().toISOString(),
   };
@@ -499,6 +501,28 @@ export async function fetchSupabaseCrmSnapshot(client: SupabaseClient): Promise<
   });
 
   return { leads: Array.from(leadsById.values()), groups, managers };
+}
+
+/**
+ * Re-read one lead's row and activities, e.g. after a database trigger changed its follow-up date.
+ * Groups and appointment date are not re-read; callers keep their own.
+ */
+export async function fetchSupabaseLeadFresh(client: SupabaseClient, leadId: string) {
+  const { data: row, error } = await client.from("leads").select("*").eq("id", leadId).maybeSingle();
+  if (error) throw new Error(formatSupabaseError(error, "Re-reading the lead"));
+  if (!row) return null;
+
+  const { data: activityData, error: activityError } = await client
+    .from("activities")
+    .select("*")
+    .eq("lead_id", leadId)
+    .order("created_at", { ascending: false });
+  if (activityError) throw new Error(formatSupabaseError(activityError, "Re-reading lead activities"));
+
+  const activities = ((activityData ?? []) as SupabaseActivityRecord[])
+    .map((item) => mapSupabaseActivityToEntry(item, leadId))
+    .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime());
+  return mapSupabaseLeadToLead(row as SupabaseLeadRecord, activities);
 }
 
 export async function fetchSupabaseLeads(client: SupabaseClient): Promise<Lead[]> {
