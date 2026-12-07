@@ -1,5 +1,5 @@
 import { createClient } from "@/utils/supabase/client";
-import { type Lead, type LeadClientSide, type LeadGrade, type LeadGroup, type LeadStage, type ActivityEntry } from "@/lib/crm";
+import { type Lead, type LeadClientSide, type LeadGrade, type LeadGroup, type LeadManager, type LeadStage, type ActivityEntry } from "@/lib/crm";
 
 type SupabaseClient = ReturnType<typeof createClient>;
 
@@ -29,6 +29,7 @@ type SupabaseLeadRecord = {
   outstanding_loan?: number | null;
   ownership_structure?: string | null;
   client_side?: string | null;
+  managed_by_id?: string | null;
   mop_ssd_status?: string | null;
   buying_objective?: string | null;
   budget_min?: number | null;
@@ -97,9 +98,17 @@ type SupabaseLeadGroupAssignmentRecord = {
   created_at?: string;
 };
 
+type SupabaseLeadManagerRecord = {
+  id?: string;
+  name?: string | null;
+  color?: string | null;
+  is_active?: boolean | null;
+};
+
 export type SupabaseCrmSnapshot = {
   leads: Lead[];
   groups: LeadGroup[];
+  managers: LeadManager[];
 };
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -225,6 +234,7 @@ export function mapLeadToSupabaseLead(lead: Lead): SupabaseLeadRecord {
     source: lead.source || null,
     campaign: lead.campaign || null,
     client_side: mapLeadClientSideToSupabase(lead.clientSide),
+    managed_by_id: lead.managedById && isValidSupabaseUuid(lead.managedById) ? lead.managedById : null,
     last_contact_at: lead.lastContact || null,
     next_action_type: lead.nextAction || null,
     next_action_at: lead.nextFollowUp || null,
@@ -251,6 +261,7 @@ export function mapSupabaseLeadToLead(record: SupabaseLeadRecord, activities: Ac
     name: fullName || "Unnamed lead",
     phone: record.phone ?? "",
     groups,
+    managedById: record.managed_by_id ?? null,
     grade,
     source,
     campaign: record.campaign ?? "",
@@ -307,11 +318,74 @@ export async function fetchSupabaseLeadGroups(client: SupabaseClient): Promise<L
   return ((data ?? []) as SupabaseLeadGroupRecord[]).map(mapSupabaseLeadGroupToLeadGroup);
 }
 
+function mapSupabaseLeadManager(record: SupabaseLeadManagerRecord): LeadManager {
+  return {
+    id: record.id ?? `manager-${Date.now()}`,
+    name: record.name?.trim() || "Unnamed manager",
+    color: record.color ?? null,
+    isActive: record.is_active ?? true,
+  };
+}
+
+export async function fetchSupabaseLeadManagers(client: SupabaseClient): Promise<LeadManager[]> {
+  const { data, error } = await client.from("lead_managers").select("id, name, color, is_active").order("name", { ascending: true });
+  if (error) throw new Error(formatSupabaseError(error, "Reading lead managers"));
+  return ((data ?? []) as SupabaseLeadManagerRecord[]).map(mapSupabaseLeadManager);
+}
+
+export async function createSupabaseLeadManager(client: SupabaseClient, input: { name: string; color?: string | null }) {
+  const name = input.name.trim();
+  if (!name) throw new Error("Manager name is required.");
+
+  const { data, error } = await client
+    .from("lead_managers")
+    .insert({ name, color: input.color?.trim() || null, is_active: true })
+    .select("id, name, color, is_active")
+    .single();
+
+  if (error) {
+    if (error.code === "23505") throw new Error(`A manager named "${name}" already exists.`);
+    throw new Error(formatSupabaseError(error, "Creating the manager"));
+  }
+  return mapSupabaseLeadManager(data as SupabaseLeadManagerRecord);
+}
+
+export async function updateSupabaseLeadManager(
+  client: SupabaseClient,
+  managerId: string,
+  updates: { name?: string; color?: string | null; isActive?: boolean }
+) {
+  if (!isValidSupabaseUuid(managerId)) throw new Error("Manager cannot be updated because the id is not a valid UUID.");
+
+  const payload: Record<string, string | boolean | null> = { updated_at: new Date().toISOString() };
+  if (typeof updates.name === "string") {
+    const trimmedName = updates.name.trim();
+    if (!trimmedName) throw new Error("Manager name is required.");
+    payload.name = trimmedName;
+  }
+  if (Object.prototype.hasOwnProperty.call(updates, "color")) payload.color = updates.color?.trim() || null;
+  if (typeof updates.isActive === "boolean") payload.is_active = updates.isActive;
+
+  const { data, error } = await client
+    .from("lead_managers")
+    .update(payload)
+    .eq("id", managerId)
+    .select("id, name, color, is_active")
+    .single();
+
+  if (error) {
+    if (error.code === "23505") throw new Error(`A manager named "${payload.name}" already exists.`);
+    throw new Error(formatSupabaseError(error, "Updating the manager"));
+  }
+  return mapSupabaseLeadManager(data as SupabaseLeadManagerRecord);
+}
+
 export async function fetchSupabaseCrmSnapshot(client: SupabaseClient): Promise<SupabaseCrmSnapshot> {
   const { data: leadRows, error: leadError } = await client.from("leads").select("*").order("created_at", { ascending: false });
   if (leadError) throw new Error(formatSupabaseError(leadError, "Reading leads"));
 
   const groups = await fetchSupabaseLeadGroups(client);
+  const managers = await fetchSupabaseLeadManagers(client);
   const groupsById = new Map(groups.map((group) => [group.id, group]));
 
   const leadIds = (leadRows ?? []).map((row) => row.id).filter(Boolean);
@@ -424,7 +498,7 @@ export async function fetchSupabaseCrmSnapshot(client: SupabaseClient): Promise<
     leadsById.set(row.id, mappedLead);
   });
 
-  return { leads: Array.from(leadsById.values()), groups };
+  return { leads: Array.from(leadsById.values()), groups, managers };
 }
 
 export async function fetchSupabaseLeads(client: SupabaseClient): Promise<Lead[]> {
