@@ -498,6 +498,42 @@ export function matchesManagerFilter(lead: Lead, filter: ManagerFilter) {
   return lead.managedById === filter;
 }
 
+const REAL_CONVERSATION_PATTERN = /^(Connected with |Connected next step|Stage updated to (Conversation|Appointment Set|Active Client)\b)/i;
+
+/** True when an activity records a two-way conversation (not just an attempt or a no-answer). */
+export function isRealConversationActivity(entry: ActivityEntry) {
+  if (entry.type === "appointment") return true;
+  return REAL_CONVERSATION_PATTERN.test(entry.details.trim());
+}
+
+/** Number of leads with at least one real conversation in the last `days` days. */
+export function countLeadsWithRecentConversation(leads: Lead[], days = 7) {
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - days);
+  return leads.filter((lead) =>
+    lead.activity.some((entry) => new Date(entry.createdAt) >= cutoff && isRealConversationActivity(entry))
+  ).length;
+}
+
+/** Follow-Up leads that need action now: dated today, overdue, or with no date. */
+export function isFollowUpDueNow(lead: Lead) {
+  if (lead.stage !== "Follow-Up") return false;
+  return !lead.nextFollowUp || isOverdue(lead.nextFollowUp) || isDueToday(lead.nextFollowUp);
+}
+
+/** Dashboard board order: dated leads by follow-up date (most overdue first), then undated leads newest first. */
+export function compareBoardLeads(a: Lead, b: Lead) {
+  const aDue = a.nextFollowUp ? new Date(a.nextFollowUp).getTime() : Number.NaN;
+  const bDue = b.nextFollowUp ? new Date(b.nextFollowUp).getTime() : Number.NaN;
+  const aHasDue = Number.isFinite(aDue);
+  const bHasDue = Number.isFinite(bDue);
+  if (aHasDue && bHasDue) return aDue - bDue;
+  if (aHasDue !== bHasDue) return aHasDue ? -1 : 1;
+  const aCreated = a.createdDate ? new Date(a.createdDate).getTime() : 0;
+  const bCreated = b.createdDate ? new Date(b.createdDate).getTime() : 0;
+  return bCreated - aCreated;
+}
+
 export function getStorageKey() {
   return "livebetter-prospecting-os";
 }

@@ -7,18 +7,20 @@ import {
   type ActivityEntry,
   buildCallLink,
   buildWhatsAppLink,
+  compareBoardLeads,
   compareLeadPriority,
+  countLeadsWithRecentConversation,
   describeOutcome,
   emptyLead,
   formatDate,
   getLeadQueueReason,
   getStorageKey,
   getSuggestedObjective,
-  getWeeklyActivityMetrics,
   gradeAccent,
   gradeLabels,
   hasDuplicateLead,
   isDueToday,
+  isFollowUpDueNow,
   isOverdue,
   type Lead,
   type LeadClientSide,
@@ -114,6 +116,13 @@ type GroupManagerDraft = {
 const DEFAULT_GROUP_COLOR = "#f1e6cc";
 const DEFAULT_MANAGER_COLOR = "#e7e0d0";
 const MANAGER_FILTER_STORAGE_KEY = "livebetter-manager-filter";
+const BOARD_PREVIEW_LIMIT = 5;
+const BOARD_DRAG_TYPE = "application/x-livebetter-lead-id";
+const DASHBOARD_BOARD_COLUMNS: { stage: LeadStage; label: string }[] = [
+  { stage: "New Lead", label: "New Lead" },
+  { stage: "Attempting Contact", label: "Attempting Contact" },
+  { stage: "Follow-Up", label: "Follow Up" },
+];
 
 function sortLeadGroups(groups: LeadGroup[]) {
   return groups.slice().sort((left, right) => left.name.localeCompare(right.name));
@@ -197,6 +206,10 @@ export default function Home() {
   const [newGroupColor, setNewGroupColor] = useState(DEFAULT_GROUP_COLOR);
   const [groupUiError, setGroupUiError] = useState<string | null>(null);
   const [managers, setManagers] = useState<LeadManager[]>([]);
+  const [draggingLeadId, setDraggingLeadId] = useState<string | null>(null);
+  const [dragOverStage, setDragOverStage] = useState<LeadStage | null>(null);
+  const [followUpDropDraft, setFollowUpDropDraft] = useState<{ leadId: string; date: string } | null>(null);
+  const [isSavingBoardMove, setIsSavingBoardMove] = useState(false);
   const [storedManagerFilter, setManagerFilter] = useState<ManagerFilter>("All");
   const [newManagerName, setNewManagerName] = useState("");
   const [newManagerColor, setNewManagerColor] = useState(DEFAULT_MANAGER_COLOR);
@@ -889,9 +902,7 @@ export default function Home() {
     () => [...newLeadQueueLeads, ...overdueQueueLeads, ...dueTodayQueueLeads, ...unscheduledBacklogLeads],
     [newLeadQueueLeads, overdueQueueLeads, dueTodayQueueLeads, unscheduledBacklogLeads]
   );
-  const sortedPriorityLeads = useMemo(() => queueLeads.slice(0, 5), [queueLeads]);
   const todayCalls = useMemo(() => queueLeads.slice(0, 6), [queueLeads]);
-  const weeklyMetrics = useMemo(() => getWeeklyActivityMetrics(managerScopedLeads), [managerScopedLeads]);
   const currentQueueLead = useMemo(() => queueLeads.find((lead) => lead.id === currentQueueLeadId) ?? todayCalls[0] ?? null, [currentQueueLeadId, queueLeads, todayCalls]);
 
   useEffect(() => {
@@ -906,15 +917,20 @@ export default function Home() {
     }
   }, [currentQueueLeadId, queueLeads]);
 
-  const summary = useMemo(() => {
-    const total = managerScopedLeads.length;
-    const gradeA = managerScopedLeads.filter((lead) => lead.grade === "A").length;
-    const dueToday = managerScopedLeads.filter((lead) => isDueToday(lead.nextFollowUp)).length;
-    const overdue = managerScopedLeads.filter((lead) => isOverdue(lead.nextFollowUp)).length;
-    const appointments = managerScopedLeads.filter((lead) => lead.stage === "Appointment Set" || lead.stage === "Showflat").length;
-    const conversionRate = total ? Math.round((managerScopedLeads.filter((lead) => lead.stage === "Closed").length / total) * 100) : 0;
-    return { total, gradeA, dueToday, overdue, appointments, conversionRate };
-  }, [managerScopedLeads]);
+  const dashboardStats = useMemo(() => ({
+    highestPriority: managerScopedLeads.filter((lead) => lead.stage === "New Lead" || lead.stage === "Attempting Contact").length,
+    followUpToday: managerScopedLeads.filter(isFollowUpDueNow).length,
+    conversationsThisWeek: countLeadsWithRecentConversation(managerScopedLeads, 7),
+    total: managerScopedLeads.length,
+  }), [managerScopedLeads]);
+
+  const dashboardBoard = useMemo(
+    () => DASHBOARD_BOARD_COLUMNS.map((column) => ({
+      ...column,
+      leads: managerScopedLeads.filter((lead) => lead.stage === column.stage).sort(compareBoardLeads),
+    })),
+    [managerScopedLeads]
+  );
 
   const openLead = (lead: Lead) => {
     if (activeView === "Master CRM") {
@@ -1460,6 +1476,62 @@ export default function Home() {
           : "Unable to persist this stage change to Supabase."
       );
       throw error;
+    }
+  };
+
+  const openMasterCrm = (stage: LeadStage | "All") => {
+    // Keep the shared manager filter; reset the others so the list matches what was clicked.
+    setSearch("");
+    setGradeFilter("All");
+    setSourceFilter("All");
+    setGroupFilterIds([]);
+    setStageFilter(stage);
+    setActiveView("Master CRM");
+  };
+
+  const dropLeadOnStage = (leadId: string, stage: LeadStage) => {
+    setDraggingLeadId(null);
+    setDragOverStage(null);
+    const lead = leads.find((item) => item.id === leadId);
+    if (!lead || lead.stage === stage || isSavingBoardMove) return;
+
+    if (stage === "Follow-Up") {
+      const currentDate = lead.nextFollowUp?.slice(0, 10) ?? "";
+      setFollowUpDropDraft({ leadId, date: isValidDateOnly(currentDate) && !isOverdue(currentDate) ? currentDate : nextFollowUpDate(1) });
+      return;
+    }
+
+    setIsSavingBoardMove(true);
+    void changeLeadStage(lead, stage)
+      .catch(() => undefined)
+      .finally(() => setIsSavingBoardMove(false));
+  };
+
+  const confirmFollowUpDrop = async () => {
+    if (!followUpDropDraft) return;
+    const lead = leads.find((item) => item.id === followUpDropDraft.leadId);
+    const date = followUpDropDraft.date.trim();
+    if (!lead) {
+      setFollowUpDropDraft(null);
+      return;
+    }
+    if (!isValidDateOnly(date)) {
+      alert("Please choose a valid follow-up date.");
+      return;
+    }
+
+    try {
+      setIsSavingBoardMove(true);
+      await persistLeadMutation(
+        lead.id,
+        { stage: "Follow-Up", nextFollowUp: date, nextAction: lead.nextAction === "Set next follow-up" ? "" : lead.nextAction },
+        { type: "status", title: "Stage changed", details: `Stage updated to Follow-Up. Next follow-up set for ${date}` }
+      );
+      setFollowUpDropDraft(null);
+    } catch (error) {
+      alert(error instanceof Error ? error.message : "Unable to move this lead to Follow Up.");
+    } finally {
+      setIsSavingBoardMove(false);
     }
   };
 
@@ -2254,79 +2326,104 @@ export default function Home() {
                 <span className="font-semibold text-[#171717]">Showing leads for</span>
                 {renderManagerFilterSelect("rounded-2xl border border-[#e7e0d0] bg-white px-3 py-2 text-[#171717]")}
               </div>
-              <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+              <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 {[
-                  { label: "Total Leads", value: summary.total },
-                  { label: "Grade A Leads", value: summary.gradeA },
-                  { label: "Follow-ups Due Today", value: summary.dueToday },
-                  { label: "Overdue Follow-ups", value: summary.overdue },
-                  { label: "Appointments", value: summary.appointments },
-                  { label: "Calls Made This Week", value: weeklyMetrics.calls },
-                  { label: "Conversations This Week", value: weeklyMetrics.conversations },
-                  { label: "Appointment Conversion Rate", value: `${summary.conversionRate}%` },
+                  { label: "Highest Priority", hint: "New + Attempting Contact", value: dashboardStats.highestPriority, onClick: () => setActiveView("Daily Queue") },
+                  { label: "Follow Up Today", hint: "Today, overdue or no date", value: dashboardStats.followUpToday, onClick: () => openMasterCrm("Follow-Up") },
+                  { label: "Conversations This Week", hint: "Leads you actually spoke with", value: dashboardStats.conversationsThisWeek, onClick: () => openMasterCrm("All") },
+                  { label: "Total Leads", hint: "Open Master CRM", value: dashboardStats.total, onClick: () => openMasterCrm("All") },
                 ].map((card) => (
-                  <div key={card.label} className="rounded-[24px] border border-[#e7e0d0] bg-white p-5 shadow-sm">
+                  <button
+                    key={card.label}
+                    onClick={card.onClick}
+                    className="rounded-[24px] border border-[#e7e0d0] bg-white p-5 text-left shadow-sm transition hover:border-[#b08c2c] hover:shadow-md"
+                  >
                     <p className="text-sm text-[#5f5a52]">{card.label}</p>
-                    <p className="mt-3 text-2xl font-semibold">{card.value}</p>
-                  </div>
+                    <p className="mt-3 text-3xl font-semibold">{card.value}</p>
+                    <p className="mt-2 text-xs text-[#8a8478]">{card.hint} →</p>
+                  </button>
                 ))}
               </section>
 
-              <section className="grid gap-6 xl:grid-cols-[1.3fr_0.7fr]">
-                <div className="rounded-[24px] border border-[#e7e0d0] bg-white p-6 shadow-sm">
-                  <div className="mb-4 flex items-center justify-between">
-                    <div>
-                      <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Today's Priority</p>
-                      <h3 className="mt-2 text-xl font-semibold">Highest value leads needing action</h3>
-                    </div>
+              <section className="rounded-[24px] border border-[#e7e0d0] bg-white p-6 shadow-sm">
+                <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Pipeline</p>
+                    <h3 className="mt-2 text-xl font-semibold">Leads to work, by stage</h3>
                   </div>
-                  <div className="space-y-3">
-                    {sortedPriorityLeads.map((lead) => (
-                      <div key={lead.id} className="rounded-2xl border border-[#e7e0d0] bg-[#fcfaef] p-4">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div>
-                            <p className="font-semibold">{lead.name}</p>
-                            <p className="text-sm text-[#5f5a52]">{lead.grade} · {lead.source} · {lead.stage} · {getManagerName(lead.managedById)}</p>
-                          </div>
-                          <div className={`rounded-full border px-3 py-1 text-xs font-semibold ${gradeAccent[lead.grade]}`}>{gradeLabels[lead.grade]}</div>
-                        </div>
-                        <div className="mt-3 grid gap-2 text-sm text-[#5f5a52] md:grid-cols-2">
-                          <p>Last contact: {formatDate(lead.lastContact)}</p>
-                          <p>Next action: {lead.nextAction}</p>
-                          <p>Follow-up: {formatDate(lead.nextFollowUp)}</p>
-                          <p>Stage: {lead.stage}</p>
-                        </div>
-                        <div className="mt-4 flex flex-wrap gap-2">
-                            <button onClick={() => { void handleLeadAction(lead.id, "CALL"); }} className="rounded-full border border-[#e7e0d0] bg-white px-3 py-2 text-sm">Call</button>
-                            <button onClick={() => { void handleLeadAction(lead.id, "WHATSAPP"); }} className="rounded-full border border-[#e7e0d0] bg-white px-3 py-2 text-sm">WhatsApp</button>
-                            <button onClick={() => { void handleLeadAction(lead.id, "NO ANSWER"); }} className="rounded-full bg-[#171717] px-3 py-2 text-sm text-white">No Answer</button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+                  <p className="text-xs text-[#8a8478]">Drag a card to another column to change its stage.</p>
                 </div>
-
-                <div className="rounded-[24px] border border-[#e7e0d0] bg-white p-6 shadow-sm">
-                  <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Weekly activity</p>
-                  <h3 className="mt-2 text-xl font-semibold">Calls, conversations and appointments</h3>
-                  <div className="mt-6 space-y-4">
-                    {[
-                      { label: "Calls", value: weeklyMetrics.calls, target: "20/week" },
-                      { label: "Conversations", value: weeklyMetrics.conversations, target: "15/week" },
-                      { label: "Appointments", value: weeklyMetrics.appointments, target: "8/week" },
-                    ].map((item) => (
-                      <div key={item.label}>
-                        <div className="mb-2 flex items-center justify-between text-sm">
-                          <span>{item.label}</span>
-                          <span className="font-semibold">{item.value}</span>
-                        </div>
-                        <div className="h-2 rounded-full bg-[#f0e8d8]">
-                          <div className="h-2 rounded-full bg-[#171717]" style={{ width: `${Math.min(100, Math.round((Number(item.value) / 20) * 100))}%` }} />
-                        </div>
-                        <p className="mt-1 text-xs text-[#5f5a52]">Target {item.target}</p>
+                <div className="grid gap-4 md:grid-cols-3">
+                  {dashboardBoard.map((column) => (
+                    <div
+                      key={column.stage}
+                      onDragOver={(event) => {
+                        // Read the drag payload type, not React state: the first dragover can fire before state updates.
+                        if (!event.dataTransfer.types.includes(BOARD_DRAG_TYPE)) return;
+                        event.preventDefault();
+                        event.dataTransfer.dropEffect = "move";
+                        if (dragOverStage !== column.stage) setDragOverStage(column.stage);
+                      }}
+                      onDragLeave={(event) => {
+                        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragOverStage(null);
+                      }}
+                      onDrop={(event) => {
+                        event.preventDefault();
+                        const leadId = event.dataTransfer.getData(BOARD_DRAG_TYPE);
+                        if (leadId) dropLeadOnStage(leadId, column.stage);
+                      }}
+                      className={`flex flex-col rounded-[20px] border p-4 transition ${dragOverStage === column.stage ? "border-[#b08c2c] bg-[#f8f3e5]" : "border-[#e7e0d0] bg-[#fcfaef]"}`}
+                    >
+                      <div className="mb-3 flex items-center justify-between">
+                        <h4 className="font-semibold">{column.label}</h4>
+                        <span className="rounded-full bg-white px-2.5 py-0.5 text-sm font-semibold text-[#5f5a52]">{column.leads.length}</span>
                       </div>
-                    ))}
-                  </div>
+                      <div className="flex-1 space-y-2">
+                        {column.leads.slice(0, BOARD_PREVIEW_LIMIT).map((lead) => {
+                          const overdue = Boolean(lead.nextFollowUp && isOverdue(lead.nextFollowUp));
+                          return (
+                            <div
+                              key={lead.id}
+                              role="button"
+                              tabIndex={0}
+                              draggable={!isSavingBoardMove}
+                              onDragStart={(event) => {
+                                event.dataTransfer.setData(BOARD_DRAG_TYPE, lead.id);
+                                event.dataTransfer.effectAllowed = "move";
+                                setDraggingLeadId(lead.id);
+                              }}
+                              onDragEnd={() => {
+                                setDraggingLeadId(null);
+                                setDragOverStage(null);
+                              }}
+                              onClick={() => openLead(lead)}
+                              onKeyDown={(event) => { if (event.key === "Enter") openLead(lead); }}
+                              className={`cursor-grab rounded-2xl border bg-white p-3 text-sm shadow-sm transition hover:border-[#b08c2c] active:cursor-grabbing ${draggingLeadId === lead.id ? "opacity-50" : ""} ${selectedLeadId === lead.id ? "border-[#171717]" : "border-[#e7e0d0]"}`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <p className="font-semibold text-[#171717]">{lead.name}</p>
+                                <span className={`shrink-0 rounded-full border px-2 py-0.5 text-xs font-semibold ${gradeAccent[lead.grade]}`}>{lead.grade}</span>
+                              </div>
+                              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                                {renderManagerChip(lead.managedById)}
+                                <span className={overdue ? "font-semibold text-[#b42318]" : "text-[#5f5a52]"}>
+                                  {lead.nextFollowUp ? `${overdue ? "Overdue · " : "Follow-up "}${formatDate(lead.nextFollowUp)}` : "No follow-up date"}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                        {column.leads.length === 0 ? (
+                          <p className="rounded-2xl border border-dashed border-[#e7e0d0] px-3 py-6 text-center text-sm text-[#8a8478]">No leads here.</p>
+                        ) : null}
+                      </div>
+                      {column.leads.length > 0 ? (
+                        <button onClick={() => openMasterCrm(column.stage)} className="mt-3 self-start text-sm font-semibold text-[#5f5a52] underline">
+                          View all {column.leads.length}
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
                 </div>
               </section>
             </div>
@@ -3222,6 +3319,59 @@ export default function Home() {
                 className="rounded-2xl bg-[#171717] px-4 py-2 text-white"
               >
                 Save appointment
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {followUpDropDraft ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-md rounded-[24px] border border-[#e7e0d0] bg-white p-6 shadow-xl">
+            <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Move to Follow Up</p>
+            <h3 className="mt-2 text-xl font-semibold">{leads.find((lead) => lead.id === followUpDropDraft.leadId)?.name ?? "Lead"}</h3>
+            <p className="mt-2 text-sm text-[#5f5a52]">When should you follow up?</p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              {[
+                { label: "Tomorrow", days: 1 },
+                { label: "3 days", days: 3 },
+                { label: "1 week", days: 7 },
+              ].map((option) => {
+                const value = nextFollowUpDate(option.days);
+                return (
+                  <button
+                    key={option.label}
+                    onClick={() => setFollowUpDropDraft((prev) => (prev ? { ...prev, date: value } : prev))}
+                    className={`rounded-full border px-3 py-2 text-sm ${followUpDropDraft.date === value ? "border-[#171717] bg-[#171717] text-white" : "border-[#e7e0d0]"}`}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+            <label className="mt-4 block text-sm text-[#5f5a52]">
+              Or pick a date
+              <input
+                type="date"
+                value={followUpDropDraft.date}
+                onChange={(event) => setFollowUpDropDraft((prev) => (prev ? { ...prev, date: event.target.value } : prev))}
+                className="mt-1 w-full rounded-2xl border border-[#e7e0d0] px-3 py-2 text-[#171717]"
+              />
+            </label>
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                onClick={() => setFollowUpDropDraft(null)}
+                disabled={isSavingBoardMove}
+                className="rounded-full border border-[#e7e0d0] px-4 py-2 text-sm"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => { void confirmFollowUpDrop(); }}
+                disabled={isSavingBoardMove || !followUpDropDraft.date}
+                className="rounded-full bg-[#171717] px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
+              >
+                {isSavingBoardMove ? "Saving..." : "Move to Follow Up"}
               </button>
             </div>
           </div>
