@@ -45,6 +45,7 @@ import {
   deleteSupabaseLeadGroup,
   deleteSupabaseLead,
   fetchSupabaseCrmSnapshot,
+  fetchSupabaseLeadFresh,
   inspectSupabaseLeadRead,
   isValidSupabaseUuid,
   setSupabaseLeadGroupAssignments,
@@ -210,6 +211,7 @@ export default function Home() {
   const [dragOverStage, setDragOverStage] = useState<LeadStage | null>(null);
   const [followUpDropDraft, setFollowUpDropDraft] = useState<{ leadId: string; date: string } | null>(null);
   const [isSavingBoardMove, setIsSavingBoardMove] = useState(false);
+  const [savingFollowUpLeadId, setSavingFollowUpLeadId] = useState<string | null>(null);
   const [storedManagerFilter, setManagerFilter] = useState<ManagerFilter>("All");
   const [newManagerName, setNewManagerName] = useState("");
   const [newManagerColor, setNewManagerColor] = useState(DEFAULT_MANAGER_COLOR);
@@ -1001,6 +1003,27 @@ export default function Home() {
     return createdGroup;
   }, [findGroupByName, updateLeadGroupsInState]);
 
+  /**
+   * Periodic groups are handled by database triggers that can change a lead's follow-up date,
+   * stage and activity. Re-read the lead afterwards so the screen (and later saves) use the new values.
+   */
+  const refreshLeadFromServer = useCallback(async (leadId: string) => {
+    try {
+      const fresh = await fetchSupabaseLeadFresh(createClient(), leadId);
+      if (!fresh) return;
+      setLeads((prev) => prev.map((lead) => (lead.id === leadId ? {
+        ...lead,
+        ...fresh,
+        groups: lead.groups,
+        appointmentDate: lead.appointmentDate || fresh.appointmentDate,
+        lastOutcome: lead.lastOutcome,
+        lastOutcomeNotes: lead.lastOutcomeNotes,
+      } : lead)));
+    } catch (error) {
+      console.error("Unable to refresh the lead after a periodic follow-up update:", error);
+    }
+  }, []);
+
   const saveLeadGroups = useCallback(async (leadId: string, nextGroups: LeadGroup[]) => {
     const currentLead = leads.find((lead) => lead.id === leadId);
     if (!currentLead) {
@@ -1012,7 +1035,10 @@ export default function Home() {
     await setSupabaseLeadGroupAssignments(client, leadId, sortedGroups.map((group) => group.id));
     setLeads((prev) => prev.map((lead) => (lead.id === leadId ? { ...lead, groups: sortedGroups } : lead)));
     setDraft((prev) => (prev.id === leadId ? { ...prev, groups: sortedGroups } : prev));
-  }, [leads]);
+    if (currentLead.groups.some((group) => group.isPeriodic) || sortedGroups.some((group) => group.isPeriodic)) {
+      await refreshLeadFromServer(leadId);
+    }
+  }, [leads, refreshLeadFromServer]);
 
   const openGroupManager = useCallback(() => {
     setGroupManagerDrafts(
@@ -1104,6 +1130,8 @@ export default function Home() {
         updateLeadGroupsInState(updatedGroup);
       } else {
         removeGroupFromState(updatedGroup.id);
+        // Untagging leads from a periodic group clears their follow-up dates in the database.
+        if (updatedGroup.isPeriodic) await loadSupabaseLeads();
       }
     } catch (error) {
       setGroupUiError(error instanceof Error ? error.message : "Unable to update this group.");
@@ -1111,7 +1139,11 @@ export default function Home() {
   };
 
   const deleteManagedGroup = async (groupId: string) => {
-    if (!window.confirm("Delete this group? Leads will remain and only the group relationship will be removed.")) {
+    const groupToDelete = groups.find((group) => group.id === groupId);
+    const confirmMessage = groupToDelete?.isPeriodic
+      ? "Delete this periodic group? Its leads stay, but their follow-up dates will be cleared and the monthly cycle stops."
+      : "Delete this group? Leads will remain and only the group relationship will be removed.";
+    if (!window.confirm(confirmMessage)) {
       return;
     }
 
@@ -1125,6 +1157,7 @@ export default function Home() {
         return next;
       });
       removeGroupFromState(groupId);
+      if (groupToDelete?.isPeriodic) await loadSupabaseLeads();
     } catch (error) {
       setGroupUiError(error instanceof Error ? error.message : "Unable to delete this group.");
     }
@@ -1479,6 +1512,98 @@ export default function Home() {
     }
   };
 
+  const setLeadFollowUpDate = async (lead: Lead, date: string | null) => {
+    const currentDate = lead.nextFollowUp ? lead.nextFollowUp.slice(0, 10) : null;
+    if (currentDate === date) return;
+    try {
+      setSavingFollowUpLeadId(lead.id);
+      // Save the date without touching last-contact, then log it.
+      await persistLeadMutation(lead.id, { nextFollowUp: date ?? "" });
+      const persistedActivity = await createSupabaseActivity(createClient(), lead.id, {
+        id: `activity-${Date.now()}-follow-up-date`,
+        type: "follow-up",
+        title: date ? "Follow-up scheduled" : "Follow-up date cleared",
+        details: date ? `Next follow-up set for ${date}` : "Follow-up date cleared",
+        createdAt: new Date().toISOString(),
+      });
+      setLeads((prev) => prev.map((item) => (item.id === lead.id
+        ? { ...item, activity: sortActivitiesNewestFirst([...item.activity, persistedActivity]) }
+        : item)));
+    } catch (error) {
+      alert(error instanceof Error ? error.message : "Unable to change the follow-up date.");
+    } finally {
+      setSavingFollowUpLeadId(null);
+    }
+  };
+
+  /** Click the date to open the calendar; picking a day saves immediately. */
+  const renderFollowUpDateEditor = (lead: Lead, variant: "table" | "card" | "detail") => {
+    const value = lead.nextFollowUp ? lead.nextFollowUp.slice(0, 10) : "";
+    const overdue = Boolean(value && isOverdue(value));
+    const isSaving = savingFollowUpLeadId === lead.id;
+    const label = (() => {
+      if (isSaving) return "Saving…";
+      if (variant === "card") return value ? `${overdue ? "Overdue · " : "Follow-up "}${formatDate(value)}` : "No follow-up date";
+      if (variant === "detail") return value ? formatDate(value) : "Set a date";
+      return value ? formatDate(value) : "Set date";
+    })();
+    const textClass = overdue ? "font-semibold text-[#b42318]" : value ? "text-[#171717]" : "text-[#8a8478]";
+    const stop = (event: React.SyntheticEvent) => event.stopPropagation();
+
+    return (
+      <span
+        className="inline-flex items-center gap-1"
+        onClick={stop}
+        onKeyDown={stop}
+        onMouseDown={stop}
+        onDragStart={(event) => { event.preventDefault(); event.stopPropagation(); }}
+        draggable={false}
+      >
+        <label
+          className={`relative inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-full border border-transparent px-1.5 py-0.5 transition hover:border-[#e7e0d0] hover:bg-white ${variant === "detail" ? "text-sm" : "text-xs"} ${textClass}`}
+          title="Click to change the follow-up date"
+        >
+          <span aria-hidden="true">📅</span>
+          <span>{label}</span>
+          <input
+            type="date"
+            value={value}
+            disabled={isSaving}
+            aria-label={`Follow-up date for ${lead.name}`}
+            onClick={(event) => {
+              try {
+                event.currentTarget.showPicker();
+              } catch {
+                // Older browsers open the picker on focus instead.
+              }
+            }}
+            onChange={(event) => {
+              const next = event.target.value;
+              if (!next) {
+                void setLeadFollowUpDate(lead, null);
+                return;
+              }
+              // Ignore half-typed dates (e.g. year 0002) from keyboard entry.
+              if (isValidDateOnly(next) && Number(next.slice(0, 4)) >= 2000) void setLeadFollowUpDate(lead, next);
+            }}
+            className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+          />
+        </label>
+        {value && !isSaving ? (
+          <button
+            type="button"
+            onClick={() => { void setLeadFollowUpDate(lead, null); }}
+            className="rounded-full px-1 text-xs text-[#8a8478] hover:bg-white hover:text-[#171717]"
+            aria-label={`Clear follow-up date for ${lead.name}`}
+            title="Clear date"
+          >
+            ×
+          </button>
+        ) : null}
+      </span>
+    );
+  };
+
   const openMasterCrm = (stage: LeadStage | "All") => {
     // Keep the shared manager filter; reset the others so the list matches what was clicked.
     setSearch("");
@@ -1776,6 +1901,10 @@ export default function Home() {
     };
 
     setLeads((prev) => prev.map((lead) => (lead.id === leadId ? persistedLead : lead)));
+    if (activityToAppend && currentLead.groups.some((group) => group.isPeriodic)) {
+      // A logged follow-up can move a periodic lead to its next 15th.
+      await refreshLeadFromServer(leadId);
+    }
     return persistedLead;
   };
 
@@ -1898,6 +2027,9 @@ export default function Home() {
               activity: sortActivitiesNewestFirst([...lead.activity, ...persistedActivities]),
             } : lead))
         );
+        if (toSave.groups.some((group) => group.isPeriodic) || previousLead?.groups.some((group) => group.isPeriodic)) {
+          await refreshLeadFromServer(savedLead.id);
+        }
       } else {
         const savedLead = await createSupabaseLead(client, toSave);
         const createdActivity: ActivityEntry = {
@@ -1924,6 +2056,9 @@ export default function Home() {
         await setSupabaseLeadGroupAssignments(client, savedLead.id, toSave.groups.map((group) => group.id));
         persistedId = savedLead.id;
         setLeads((prev) => [{ ...savedLead, groups: sortLeadGroups(toSave.groups), activity: sortActivitiesNewestFirst(createdActivities) }, ...prev]);
+        if (toSave.groups.some((group) => group.isPeriodic)) {
+          await refreshLeadFromServer(savedLead.id);
+        }
       }
     } catch (error) {
       console.error("Failed to save lead to Supabase:", error);
@@ -2380,7 +2515,6 @@ export default function Home() {
                       </div>
                       <div className="flex-1 space-y-2">
                         {column.leads.slice(0, BOARD_PREVIEW_LIMIT).map((lead) => {
-                          const overdue = Boolean(lead.nextFollowUp && isOverdue(lead.nextFollowUp));
                           return (
                             <div
                               key={lead.id}
@@ -2406,9 +2540,7 @@ export default function Home() {
                               </div>
                               <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
                                 {renderManagerChip(lead.managedById)}
-                                <span className={overdue ? "font-semibold text-[#b42318]" : "text-[#5f5a52]"}>
-                                  {lead.nextFollowUp ? `${overdue ? "Overdue · " : "Follow-up "}${formatDate(lead.nextFollowUp)}` : "No follow-up date"}
-                                </span>
+                                {renderFollowUpDateEditor(lead, "card")}
                               </div>
                             </div>
                           );
@@ -2522,7 +2654,7 @@ export default function Home() {
                     <div>{lead.stage}</div>
                     <div>{renderManagerChip(lead.managedById)}</div>
                     <div>{renderLeadGroupSummary(lead.groups, { limit: 2, emptyLabel: "—" })}</div>
-                    <div>{formatDate(lead.nextFollowUp)}</div>
+                    <div>{renderFollowUpDateEditor(lead, "table")}</div>
                     <div className="flex gap-2">
                       <button onClick={(event) => { event.stopPropagation(); setDraft({ ...lead }); setShowModal(true); }} className="rounded-full border border-[#e7e0d0] px-2 py-1">Edit</button>
                       <button onClick={(event) => { event.stopPropagation(); void deleteLead(lead.id); }} className="rounded-full border border-[#e7e0d0] px-2 py-1">Delete</button>
@@ -3078,6 +3210,15 @@ export default function Home() {
                   <div>
                     <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Current stage</p>
                     <p className="mt-2 text-sm">{selectedLead.stage}</p>
+                  </div>
+                  <div>
+                    <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Next follow-up</p>
+                    <div className="mt-2">{renderFollowUpDateEditor(selectedLead, "detail")}</div>
+                    {selectedLead.groups.some((group) => group.isPeriodic) ? (
+                      <p className="mt-1 text-xs text-[#5f5a52]">
+                        ↻ Monthly on the 15th ({selectedLead.groups.filter((group) => group.isPeriodic).map((group) => group.name).join(", ")})
+                      </p>
+                    ) : null}
                   </div>
                 </div>
                 <div className="space-y-4">
