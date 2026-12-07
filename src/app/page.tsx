@@ -20,22 +20,24 @@ import {
   hasDuplicateLead,
   isDueToday,
   isOverdue,
-  legacyStages,
-  scriptDefaults,
   type Lead,
   type LeadClientSide,
   type LeadGrade,
   type LeadGroup,
+  type LeadManager,
   type LeadOutcome,
   type LeadSource,
   type LeadStage,
-  type ScriptLibrary,
+  type ManagerFilter,
+  matchesManagerFilter,
+  UNASSIGNED_MANAGER_FILTER,
   v15Stages,
 } from "@/lib/crm";
 import {
   createSupabaseActivity,
   createSupabaseAppointment,
   createSupabaseLeadGroup,
+  createSupabaseLeadManager,
   deleteSupabaseActivity,
   createSupabaseLead,
   deleteSupabaseLeadGroup,
@@ -45,6 +47,7 @@ import {
   isValidSupabaseUuid,
   setSupabaseLeadGroupAssignments,
   updateSupabaseLeadGroup,
+  updateSupabaseLeadManager,
   updateSupabaseLead,
 } from "@/lib/supabase-repository";
 
@@ -52,8 +55,6 @@ const views = [
   "Dashboard",
   "Daily Queue",
   "Master CRM",
-  "Pipeline",
-  "Playbook",
   "Settings",
 ] as const;
 
@@ -111,6 +112,8 @@ type GroupManagerDraft = {
 };
 
 const DEFAULT_GROUP_COLOR = "#f1e6cc";
+const DEFAULT_MANAGER_COLOR = "#e7e0d0";
+const MANAGER_FILTER_STORAGE_KEY = "livebetter-manager-filter";
 
 function sortLeadGroups(groups: LeadGroup[]) {
   return groups.slice().sort((left, right) => left.name.localeCompare(right.name));
@@ -193,7 +196,13 @@ export default function Home() {
   const [newGroupName, setNewGroupName] = useState("");
   const [newGroupColor, setNewGroupColor] = useState(DEFAULT_GROUP_COLOR);
   const [groupUiError, setGroupUiError] = useState<string | null>(null);
-  const [scriptLibrary, setScriptLibrary] = useState<ScriptLibrary>(scriptDefaults);
+  const [managers, setManagers] = useState<LeadManager[]>([]);
+  const [storedManagerFilter, setManagerFilter] = useState<ManagerFilter>("All");
+  const [newManagerName, setNewManagerName] = useState("");
+  const [newManagerColor, setNewManagerColor] = useState(DEFAULT_MANAGER_COLOR);
+  const [managerSettingsDrafts, setManagerSettingsDrafts] = useState<Record<string, { name: string; color: string }>>({});
+  const [managerUiError, setManagerUiError] = useState<string | null>(null);
+  const [isSavingManager, setIsSavingManager] = useState(false);
   const [currentQueueLeadId, setCurrentQueueLeadId] = useState<string | null>(null);
   const [queueNoteInput, setQueueNoteInput] = useState("");
   const [detailNoteInput, setDetailNoteInput] = useState("");
@@ -242,7 +251,6 @@ export default function Home() {
   }>({ status: "idle", authenticated: false, leadCount: 0, rawLeadCount: 0, leads: [], error: null, errorCode: null, errorMessage: null, sessionExists: false, userExists: false });
 
   const stageOptionsForSelection = useMemo(() => v15Stages, []);
-  const stageOptionsForFilterAndPipeline = useMemo(() => [...v15Stages, ...legacyStages], []);
   const activeClientSides = useMemo(() => ["Buyer", "Seller", "Buyer + Seller"] as const, []);
 
   useEffect(() => {
@@ -301,6 +309,7 @@ export default function Home() {
       // Use successfully fetched Supabase leads as the Master CRM dataset.
       setLeads(leadsFromSupabase);
       setGroups(crmSnapshot.groups);
+      setManagers(crmSnapshot.managers);
       if (options?.focusLeadId) {
         const focusedLead = leadsFromSupabase.find((lead) => lead.id === options.focusLeadId);
         if (focusedLead) setSelectedLeadId(focusedLead.id);
@@ -471,23 +480,74 @@ export default function Home() {
 
   useEffect(() => {
     try {
-      const stored = window.localStorage.getItem(getStorageKey());
-      if (stored) {
-        const parsed = JSON.parse(stored) as { leads?: Lead[]; scripts?: ScriptLibrary };
-        if (parsed.scripts) setScriptLibrary(parsed.scripts);
-      }
+      const storedManagerFilter = window.localStorage.getItem(MANAGER_FILTER_STORAGE_KEY);
+      if (storedManagerFilter) setManagerFilter(storedManagerFilter);
     } catch {
-      // Ignore localStorage read errors. Supabase remains the source of truth.
+      // Ignore localStorage read errors.
     }
   }, []);
 
+  const selectManagerFilter = (value: ManagerFilter) => {
+    setManagerFilter(value);
+    try {
+      window.localStorage.setItem(MANAGER_FILTER_STORAGE_KEY, value);
+    } catch {
+      // Ignore localStorage write errors.
+    }
+  };
+
   useEffect(() => {
     if (leads.length) {
-      window.localStorage.setItem(getStorageKey(), JSON.stringify({ leads, scripts: scriptLibrary }));
+      window.localStorage.setItem(getStorageKey(), JSON.stringify({ leads }));
     }
-  }, [leads, scriptLibrary]);
+  }, [leads]);
 
   const selectedLead = leads.find((lead) => lead.id === selectedLeadId) ?? null;
+  const managersById = useMemo(() => new Map(managers.map((manager) => [manager.id, manager])), [managers]);
+  // A remembered filter for a manager that no longer exists falls back to "All".
+  const managerFilter: ManagerFilter =
+    storedManagerFilter === "All" || storedManagerFilter === UNASSIGNED_MANAGER_FILTER || managersById.has(storedManagerFilter) || !managers.length
+      ? storedManagerFilter
+      : "All";
+  const activeManagers = useMemo(
+    () => managers.filter((manager) => manager.isActive).sort((left, right) => left.name.localeCompare(right.name)),
+    [managers]
+  );
+  const getManagerName = (managerId?: string | null) => (managerId ? managersById.get(managerId)?.name ?? "Unknown" : "Unassigned");
+  const renderManagerChip = (managerId?: string | null) => {
+    if (!managerId) return <span className="text-xs text-[#8a8478]">Unassigned</span>;
+    const manager = managersById.get(managerId);
+    return (
+      <span
+        className="inline-flex w-fit items-center rounded-full border px-2 py-1 text-xs font-medium"
+        style={getLeadGroupChipStyle(manager?.color ?? DEFAULT_MANAGER_COLOR)}
+        title={manager && !manager.isActive ? "Inactive manager" : undefined}
+      >
+        {manager?.name ?? "Unknown"}{manager && !manager.isActive ? " (inactive)" : ""}
+      </span>
+    );
+  };
+  // Active managers, plus the lead's current manager even if it has been deactivated.
+  const managerOptionsFor = (currentManagerId?: string | null) => {
+    const current = currentManagerId ? managersById.get(currentManagerId) : undefined;
+    return current && !current.isActive ? [...activeManagers, current] : activeManagers;
+  };
+  const renderManagerFilterSelect = (className: string) => (
+    <select
+      value={managerFilter}
+      onChange={(event) => selectManagerFilter(event.target.value)}
+      className={className}
+      aria-label="Filter by manager"
+    >
+      <option value="All">All managers</option>
+      {managers.map((manager) => (
+        <option key={manager.id} value={manager.id}>{manager.name}{manager.isActive ? "" : " (inactive)"}</option>
+      ))}
+      <option value={UNASSIGNED_MANAGER_FILTER}>Unassigned</option>
+    </select>
+  );
+  // Daily Queue and Dashboard only consider leads for the selected manager.
+  const managerScopedLeads = useMemo(() => leads.filter((lead) => matchesManagerFilter(lead, managerFilter)), [leads, managerFilter]);
   const activeGroups = useMemo(() => sortLeadGroups(groups.filter((group) => group.isActive)), [groups]);
   const selectedGroupFilters = useMemo(
     () => activeGroups.filter((group) => groupFilterIds.includes(group.id)),
@@ -804,25 +864,26 @@ export default function Home() {
       const matchesStage = stageFilter === "All" || lead.stage === stageFilter;
       const matchesSource = sourceFilter === "All" || lead.source === sourceFilter;
       const matchesGroups = groupFilterIds.length === 0 || lead.groups.some((group) => groupFilterIds.includes(group.id));
-      return matchesSearch && matchesGrade && matchesStage && matchesSource && matchesGroups;
+      const matchesManager = matchesManagerFilter(lead, managerFilter);
+      return matchesSearch && matchesGrade && matchesStage && matchesSource && matchesGroups && matchesManager;
     });
-  }, [groupFilterIds, leads, gradeFilter, search, sourceFilter, stageFilter]);
+  }, [groupFilterIds, leads, gradeFilter, managerFilter, search, sourceFilter, stageFilter]);
 
   const newLeadQueueLeads = useMemo(
-    () => [...leads].filter((lead) => lead.stage === "New Lead" && !isCompletedQueueLead(lead.id)).sort(compareNewestLeadFirst),
-    [completedQueueLeadIds, leads]
+    () => [...managerScopedLeads].filter((lead) => lead.stage === "New Lead" && !isCompletedQueueLead(lead.id)).sort(compareNewestLeadFirst),
+    [completedQueueLeadIds, managerScopedLeads]
   );
   const overdueQueueLeads = useMemo(
-    () => [...leads].filter((lead) => lead.stage !== "New Lead" && isOverdueLead(lead) && !isCompletedQueueLead(lead.id)).sort(compareLeadPriority),
-    [completedQueueLeadIds, leads]
+    () => [...managerScopedLeads].filter((lead) => lead.stage !== "New Lead" && isOverdueLead(lead) && !isCompletedQueueLead(lead.id)).sort(compareLeadPriority),
+    [completedQueueLeadIds, managerScopedLeads]
   );
   const dueTodayQueueLeads = useMemo(
-    () => [...leads].filter((lead) => lead.stage !== "New Lead" && isDueTodayLead(lead) && !isCompletedQueueLead(lead.id)).sort(compareLeadPriority),
-    [completedQueueLeadIds, leads]
+    () => [...managerScopedLeads].filter((lead) => lead.stage !== "New Lead" && isDueTodayLead(lead) && !isCompletedQueueLead(lead.id)).sort(compareLeadPriority),
+    [completedQueueLeadIds, managerScopedLeads]
   );
   const unscheduledBacklogLeads = useMemo(
-    () => [...leads].filter((lead) => isUnscheduledActiveLead(lead) && !isCompletedQueueLead(lead.id)).sort(compareLeadPriority),
-    [completedQueueLeadIds, leads]
+    () => [...managerScopedLeads].filter((lead) => isUnscheduledActiveLead(lead) && !isCompletedQueueLead(lead.id)).sort(compareLeadPriority),
+    [completedQueueLeadIds, managerScopedLeads]
   );
   const queueLeads = useMemo(
     () => [...newLeadQueueLeads, ...overdueQueueLeads, ...dueTodayQueueLeads, ...unscheduledBacklogLeads],
@@ -830,7 +891,7 @@ export default function Home() {
   );
   const sortedPriorityLeads = useMemo(() => queueLeads.slice(0, 5), [queueLeads]);
   const todayCalls = useMemo(() => queueLeads.slice(0, 6), [queueLeads]);
-  const weeklyMetrics = useMemo(() => getWeeklyActivityMetrics(leads), [leads]);
+  const weeklyMetrics = useMemo(() => getWeeklyActivityMetrics(managerScopedLeads), [managerScopedLeads]);
   const currentQueueLead = useMemo(() => queueLeads.find((lead) => lead.id === currentQueueLeadId) ?? todayCalls[0] ?? null, [currentQueueLeadId, queueLeads, todayCalls]);
 
   useEffect(() => {
@@ -845,22 +906,15 @@ export default function Home() {
     }
   }, [currentQueueLeadId, queueLeads]);
 
-  const pipelineByStage = useMemo(() => {
-    return stageOptionsForFilterAndPipeline.map((stage) => ({
-      stage,
-      leads: filteredLeads.filter((lead) => lead.stage === stage),
-    }));
-  }, [filteredLeads, stageOptionsForFilterAndPipeline]);
-
   const summary = useMemo(() => {
-    const total = leads.length;
-    const gradeA = leads.filter((lead) => lead.grade === "A").length;
-    const dueToday = leads.filter((lead) => isDueToday(lead.nextFollowUp)).length;
-    const overdue = leads.filter((lead) => isOverdue(lead.nextFollowUp)).length;
-    const appointments = leads.filter((lead) => lead.stage === "Appointment Set" || lead.stage === "Showflat").length;
-    const conversionRate = total ? Math.round((leads.filter((lead) => lead.stage === "Closed").length / total) * 100) : 0;
+    const total = managerScopedLeads.length;
+    const gradeA = managerScopedLeads.filter((lead) => lead.grade === "A").length;
+    const dueToday = managerScopedLeads.filter((lead) => isDueToday(lead.nextFollowUp)).length;
+    const overdue = managerScopedLeads.filter((lead) => isOverdue(lead.nextFollowUp)).length;
+    const appointments = managerScopedLeads.filter((lead) => lead.stage === "Appointment Set" || lead.stage === "Showflat").length;
+    const conversionRate = total ? Math.round((managerScopedLeads.filter((lead) => lead.stage === "Closed").length / total) * 100) : 0;
     return { total, gradeA, dueToday, overdue, appointments, conversionRate };
-  }, [leads]);
+  }, [managerScopedLeads]);
 
   const openLead = (lead: Lead) => {
     if (activeView === "Master CRM") {
@@ -1290,6 +1344,75 @@ export default function Home() {
     }
   };
 
+  const describeManagerChange = (fromId: string | null, toId: string | null) => {
+    if (!fromId && toId) return `Assigned to ${getManagerName(toId)}`;
+    if (fromId && !toId) return `Unassigned from ${getManagerName(fromId)}`;
+    return `Reassigned from ${getManagerName(fromId)} to ${getManagerName(toId)}`;
+  };
+
+  const changeLeadManager = async (lead: Lead, managerId: string | null) => {
+    const previousManagerId = lead.managedById ?? null;
+    if (previousManagerId === managerId) return;
+    try {
+      // Save the field without touching last-contact / focus fields, then log the change.
+      await persistLeadMutation(lead.id, { managedById: managerId });
+      const persistedActivity = await createSupabaseActivity(createClient(), lead.id, {
+        id: `activity-${Date.now()}-manager`,
+        type: "status",
+        title: "Managed by changed",
+        details: describeManagerChange(previousManagerId, managerId),
+        createdAt: new Date().toISOString(),
+      });
+      setLeads((prev) => prev.map((item) => (item.id === lead.id
+        ? { ...item, activity: sortActivitiesNewestFirst([...item.activity, persistedActivity]) }
+        : item)));
+    } catch (error) {
+      alert(error instanceof Error ? error.message : "Unable to change who manages this lead.");
+    }
+  };
+
+  const createManager = async () => {
+    const name = newManagerName.trim();
+    if (!name) {
+      setManagerUiError("Enter a name for the new manager.");
+      return;
+    }
+    if (managers.some((manager) => manager.name.toLowerCase() === name.toLowerCase())) {
+      setManagerUiError(`A manager named "${name}" already exists.`);
+      return;
+    }
+    try {
+      setIsSavingManager(true);
+      setManagerUiError(null);
+      const created = await createSupabaseLeadManager(createClient(), { name, color: newManagerColor });
+      setManagers((prev) => [...prev, created]);
+      setNewManagerName("");
+      setNewManagerColor(DEFAULT_MANAGER_COLOR);
+    } catch (error) {
+      setManagerUiError(error instanceof Error ? error.message : "Unable to add this manager.");
+    } finally {
+      setIsSavingManager(false);
+    }
+  };
+
+  const saveManager = async (manager: LeadManager, updates: { name?: string; color?: string | null; isActive?: boolean }) => {
+    try {
+      setIsSavingManager(true);
+      setManagerUiError(null);
+      const updated = await updateSupabaseLeadManager(createClient(), manager.id, updates);
+      setManagers((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setManagerSettingsDrafts((prev) => {
+        const next = { ...prev };
+        delete next[manager.id];
+        return next;
+      });
+    } catch (error) {
+      setManagerUiError(error instanceof Error ? error.message : "Unable to update this manager.");
+    } finally {
+      setIsSavingManager(false);
+    }
+  };
+
   const requestActiveClientSide = (current?: LeadClientSide | null): LeadClientSide | null => {
     const input = window.prompt("Client Side: Buyer, Seller, or Buyer + Seller", current ?? "Buyer");
     if (input === null) return null;
@@ -1643,6 +1766,16 @@ export default function Home() {
           });
         }
 
+        if (previousLead && (previousLead.managedById ?? null) !== (toSave.managedById ?? null)) {
+          activitiesToCreate.push({
+            id: `activity-${Date.now()}-manager`,
+            type: "status",
+            title: "Managed by changed",
+            details: describeManagerChange(previousLead.managedById ?? null, toSave.managedById ?? null),
+            createdAt: new Date().toISOString(),
+          });
+        }
+
         if (previousLead && previousLead.grade !== toSave.grade) {
           activitiesToCreate.push({
             id: `activity-${Date.now()}-grade`,
@@ -1703,12 +1836,22 @@ export default function Home() {
           createdAt: new Date().toISOString(),
         };
         const persistedCreatedActivity = await createSupabaseActivity(client, savedLead.id, createdActivity);
+        const createdActivities = [persistedCreatedActivity];
+        if (toSave.managedById) {
+          createdActivities.push(await createSupabaseActivity(client, savedLead.id, {
+            id: `activity-${Date.now()}-manager`,
+            type: "status",
+            title: "Managed by changed",
+            details: describeManagerChange(null, toSave.managedById),
+            createdAt: new Date().toISOString(),
+          }));
+        }
         if (toSave.appointmentDate) {
           await createSupabaseAppointment(client, savedLead.id, toSave.appointmentDate, toSave.remarks || "");
         }
         await setSupabaseLeadGroupAssignments(client, savedLead.id, toSave.groups.map((group) => group.id));
         persistedId = savedLead.id;
-        setLeads((prev) => [{ ...savedLead, groups: sortLeadGroups(toSave.groups), activity: sortActivitiesNewestFirst([persistedCreatedActivity]) }, ...prev]);
+        setLeads((prev) => [{ ...savedLead, groups: sortLeadGroups(toSave.groups), activity: sortActivitiesNewestFirst(createdActivities) }, ...prev]);
       }
     } catch (error) {
       console.error("Failed to save lead to Supabase:", error);
@@ -2107,6 +2250,10 @@ export default function Home() {
 
           {activeView === "Dashboard" && (
             <div className="space-y-6">
+              <div className="flex flex-wrap items-center gap-3 text-sm text-[#5f5a52]">
+                <span className="font-semibold text-[#171717]">Showing leads for</span>
+                {renderManagerFilterSelect("rounded-2xl border border-[#e7e0d0] bg-white px-3 py-2 text-[#171717]")}
+              </div>
               <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
                 {[
                   { label: "Total Leads", value: summary.total },
@@ -2139,7 +2286,7 @@ export default function Home() {
                         <div className="flex flex-wrap items-center justify-between gap-3">
                           <div>
                             <p className="font-semibold">{lead.name}</p>
-                            <p className="text-sm text-[#5f5a52]">{lead.grade} · {lead.source} · {lead.stage}</p>
+                            <p className="text-sm text-[#5f5a52]">{lead.grade} · {lead.source} · {lead.stage} · {getManagerName(lead.managedById)}</p>
                           </div>
                           <div className={`rounded-full border px-3 py-1 text-xs font-semibold ${gradeAccent[lead.grade]}`}>{gradeLabels[lead.grade]}</div>
                         </div>
@@ -2210,6 +2357,7 @@ export default function Home() {
                   <option value="Organic">Organic</option>
                   <option value="Other">Other</option>
                 </select>
+                {renderManagerFilterSelect("rounded-2xl border border-[#e7e0d0] bg-[#fcfaef] px-3 py-2")}
                 <div className="relative">
                   <button onClick={() => setShowGroupFilterMenu((prev) => !prev)} className="rounded-2xl border border-[#e7e0d0] bg-[#fcfaef] px-3 py-2 text-sm">
                     {selectedGroupFilters.length ? `Groups: ${selectedGroupFilters.map((group) => group.name).join(", ")}` : "Groups"}
@@ -2255,11 +2403,12 @@ export default function Home() {
               ) : null}
 
               <div className="overflow-hidden rounded-[24px] border border-[#e7e0d0] bg-white shadow-sm">
-                <div className="grid grid-cols-[1.2fr_0.7fr_0.8fr_0.8fr_1fr_0.8fr_0.8fr] gap-3 border-b border-[#e7e0d0] bg-[#f8f3e5] px-4 py-3 text-xs font-semibold uppercase tracking-[0.2em] text-[#5f5a52]">
+                <div className="grid grid-cols-[1.2fr_0.5fr_0.8fr_0.8fr_0.8fr_0.9fr_0.8fr_0.8fr] gap-3 border-b border-[#e7e0d0] bg-[#f8f3e5] px-4 py-3 text-xs font-semibold uppercase tracking-[0.2em] text-[#5f5a52]">
                   <div>Name</div>
                   <div>Grade</div>
                   <div>Source</div>
                   <div>Stage</div>
+                  <div>Managed By</div>
                   <div>Groups</div>
                   <div>Next Follow-up</div>
                   <div>Action</div>
@@ -2268,12 +2417,13 @@ export default function Home() {
                   <div
                     key={lead.id}
                     onClick={() => openLead(lead)}
-                    className="grid cursor-pointer grid-cols-[1.2fr_0.7fr_0.8fr_0.8fr_1fr_0.8fr_0.8fr] gap-3 border-b border-[#f0e8d8] px-4 py-3 text-sm last:border-b-0 hover:bg-[#fcfaef]"
+                    className="grid cursor-pointer grid-cols-[1.2fr_0.5fr_0.8fr_0.8fr_0.8fr_0.9fr_0.8fr_0.8fr] gap-3 border-b border-[#f0e8d8] px-4 py-3 text-sm last:border-b-0 hover:bg-[#fcfaef]"
                   >
                     <p className="text-left font-semibold text-[#171717]">{lead.name}</p>
                     <div className={`w-fit rounded-full border px-2.5 py-1 text-xs font-semibold ${gradeAccent[lead.grade]}`}>{lead.grade}</div>
                     <div>{lead.source}</div>
                     <div>{lead.stage}</div>
+                    <div>{renderManagerChip(lead.managedById)}</div>
                     <div>{renderLeadGroupSummary(lead.groups, { limit: 2, emptyLabel: "—" })}</div>
                     <div>{formatDate(lead.nextFollowUp)}</div>
                     <div className="flex gap-2">
@@ -2293,6 +2443,10 @@ export default function Home() {
                   <div>
                     <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Daily action queue</p>
                     <h3 className="mt-2 text-xl font-semibold">One lead at a time, with the next best action surfaced.</h3>
+                    <div className="mt-3 flex flex-wrap items-center gap-2 text-sm text-[#5f5a52]">
+                      <span className="font-semibold text-[#171717]">Managed by</span>
+                      {renderManagerFilterSelect("rounded-2xl border border-[#e7e0d0] bg-[#fcfaef] px-3 py-2 text-[#171717]")}
+                    </div>
                   </div>
                     <div className="rounded-2xl border border-[#e7e0d0] bg-[#fcfaef] px-4 py-3 text-sm text-[#5f5a52]">
                       {newLeadQueueLeads.length} new · {overdueQueueLeads.length} overdue · {dueTodayQueueLeads.length} due today · {unscheduledBacklogLeads.length} unscheduled
@@ -2307,6 +2461,10 @@ export default function Home() {
                         <div>
                           <p className="text-lg font-semibold">{currentQueueLead.name}</p>
                           <p className="mt-1 text-sm text-[#5f5a52]">{currentQueueLead.phone} · {currentQueueLead.source}</p>
+                          <div className="mt-2 flex items-center gap-2 text-xs text-[#5f5a52]">
+                            <span>Managed by</span>
+                            {renderManagerChip(currentQueueLead.managedById)}
+                          </div>
                         </div>
                         <div className={`rounded-full border px-3 py-1 text-xs font-semibold ${gradeAccent[currentQueueLead.grade]}`}>{gradeLabels[currentQueueLead.grade]}</div>
                       </div>
@@ -2512,45 +2670,79 @@ export default function Home() {
             </div>
           )}
 
-          {activeView === "Pipeline" && (
-            <div className="grid gap-4 xl:grid-cols-2 2xl:grid-cols-3">
-              {pipelineByStage.map((column) => (
-                <div key={column.stage} className="rounded-[24px] border border-[#e7e0d0] bg-white p-4 shadow-sm">
-                  <div className="mb-4 flex items-center justify-between">
-                    <h3 className="font-semibold">{column.stage}</h3>
-                    <span className="text-sm text-[#5f5a52]">{column.leads.length}</span>
-                  </div>
-                  <div className="space-y-3">
-                    {column.leads.map((lead) => (
-                      <div key={lead.id} className="rounded-2xl border border-[#e7e0d0] bg-[#fcfaef] p-3">
-                        <p className="font-semibold">{lead.name}</p>
-                        <div className="mt-2 flex flex-wrap gap-2 text-xs text-[#5f5a52]">
-                          <span className={`rounded-full border px-2 py-1 ${gradeAccent[lead.grade]}`}>{lead.grade}</span>
-                          <span className="rounded-full border border-[#e7e0d0] px-2 py-1">{lead.source}</span>
-                        </div>
-                        <p className="mt-3 text-sm">Next action: {lead.nextAction}</p>
-                        <p className="text-sm">Follow-up: {formatDate(lead.nextFollowUp)}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {activeView === "Playbook" && (
-            <div className="space-y-4">
-              {Object.entries(scriptLibrary).map(([key, value]) => (
-                <div key={key} className="rounded-[24px] border border-[#e7e0d0] bg-white p-5 shadow-sm">
-                  <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">{key.replace(/([A-Z])/g, " $1").replace(/^./, (char) => char.toUpperCase())}</p>
-                  <textarea value={value} onChange={(event) => setScriptLibrary((prev) => ({ ...prev, [key]: event.target.value }))} className="mt-3 min-h-[120px] w-full rounded-2xl border border-[#e7e0d0] bg-[#fcfaef] px-3 py-2" />
-                </div>
-              ))}
-            </div>
-          )}
-
           {activeView === "Settings" && (
             <div className="space-y-6">
+              <div className="rounded-[24px] border border-[#e7e0d0] bg-white p-6 shadow-sm">
+                <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Managers</p>
+                <h3 className="mt-2 text-xl font-semibold">Who can manage a lead</h3>
+                <p className="mt-2 text-sm text-[#5f5a52]">These names appear in the Managed By dropdown. Deactivating a manager hides them from the dropdown but keeps them on the leads they already manage.</p>
+                <div className="mt-5 space-y-3">
+                  {managers.length === 0 ? <p className="text-sm text-[#8a8478]">No managers yet.</p> : null}
+                  {[...managers].sort((left, right) => Number(right.isActive) - Number(left.isActive) || left.name.localeCompare(right.name)).map((manager) => {
+                    const editor = managerSettingsDrafts[manager.id] ?? { name: manager.name, color: manager.color ?? DEFAULT_MANAGER_COLOR };
+                    const isDirty = editor.name.trim() !== manager.name || editor.color !== (manager.color ?? DEFAULT_MANAGER_COLOR);
+                    const leadCount = leads.filter((lead) => lead.managedById === manager.id).length;
+                    return (
+                      <div key={manager.id} className={`flex flex-wrap items-center gap-3 rounded-2xl border border-[#e7e0d0] p-3 ${manager.isActive ? "bg-[#fcfaef]" : "bg-[#f4f1ea] opacity-75"}`}>
+                        <input
+                          type="color"
+                          value={editor.color}
+                          onChange={(event) => setManagerSettingsDrafts((prev) => ({ ...prev, [manager.id]: { ...editor, color: event.target.value } }))}
+                          className="h-9 w-12 rounded-lg border border-[#e7e0d0] bg-white"
+                          aria-label={`Colour for ${manager.name}`}
+                        />
+                        <input
+                          value={editor.name}
+                          onChange={(event) => setManagerSettingsDrafts((prev) => ({ ...prev, [manager.id]: { ...editor, name: event.target.value } }))}
+                          className="min-w-[160px] flex-1 rounded-2xl border border-[#e7e0d0] bg-white px-3 py-2 text-sm"
+                          aria-label="Manager name"
+                        />
+                        <span className="text-xs text-[#5f5a52]">{leadCount} lead{leadCount === 1 ? "" : "s"}{manager.isActive ? "" : " · inactive"}</span>
+                        {isDirty ? (
+                          <button
+                            onClick={() => { void saveManager(manager, { name: editor.name, color: editor.color }); }}
+                            disabled={isSavingManager}
+                            className="rounded-full bg-[#171717] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60"
+                          >
+                            Save
+                          </button>
+                        ) : null}
+                        <button
+                          onClick={() => { void saveManager(manager, { isActive: !manager.isActive }); }}
+                          disabled={isSavingManager}
+                          className="rounded-full border border-[#e7e0d0] bg-white px-3 py-1.5 text-xs font-semibold disabled:opacity-60"
+                        >
+                          {manager.isActive ? "Deactivate" : "Reactivate"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <input
+                    type="color"
+                    value={newManagerColor}
+                    onChange={(event) => setNewManagerColor(event.target.value)}
+                    className="h-9 w-12 rounded-lg border border-[#e7e0d0] bg-white"
+                    aria-label="Colour for new manager"
+                  />
+                  <input
+                    value={newManagerName}
+                    onChange={(event) => setNewManagerName(event.target.value)}
+                    onKeyDown={(event) => { if (event.key === "Enter") void createManager(); }}
+                    placeholder="New manager name"
+                    className="min-w-[160px] flex-1 rounded-2xl border border-[#e7e0d0] bg-[#fcfaef] px-3 py-2 text-sm"
+                  />
+                  <button
+                    onClick={() => { void createManager(); }}
+                    disabled={isSavingManager}
+                    className="rounded-2xl bg-[#171717] px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
+                  >
+                    Add manager
+                  </button>
+                </div>
+                {managerUiError ? <p className="mt-3 text-sm text-[#b08c2c]">{managerUiError}</p> : null}
+              </div>
               <div className="rounded-[24px] border border-[#e7e0d0] bg-white p-6 shadow-sm">
                 <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Operational settings</p>
                 <h3 className="mt-2 text-xl font-semibold">Manage notifications and data tools</h3>
@@ -2736,6 +2928,22 @@ export default function Home() {
                       ) : (
                         <p className="mt-2 text-sm text-[#5f5a52]">—</p>
                       )}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-[#e7e0d0] bg-white p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <p className="text-sm uppercase tracking-[0.25em] text-[#b08c2c]">Managed By</p>
+                      <select
+                        value={selectedLead.managedById ?? ""}
+                        onChange={(event) => { void changeLeadManager(selectedLead, event.target.value || null); }}
+                        className="rounded-2xl border border-[#e7e0d0] bg-[#fcfaef] px-3 py-2 text-sm"
+                        aria-label="Managed by"
+                      >
+                        <option value="">Unassigned</option>
+                        {managerOptionsFor(selectedLead.managedById).map((manager) => (
+                          <option key={manager.id} value={manager.id}>{manager.name}{manager.isActive ? "" : " (inactive)"}</option>
+                        ))}
+                      </select>
                     </div>
                   </div>
                   <div className="rounded-2xl border border-[#e7e0d0] bg-white p-4">
@@ -3040,6 +3248,19 @@ export default function Home() {
                 {['Facebook Ads','PropertyGuru','Carousell','Referral','Old Lead','Organic','Other'].map((source) => <option key={source} value={source}>{source}</option>)}
               </select>
               <input value={draft.campaign} onChange={(event) => setDraft((prev) => ({ ...prev, campaign: event.target.value }))} placeholder="Campaign" className="rounded-2xl border border-[#e7e0d0] px-3 py-2" />
+              <label className="flex items-center gap-3 rounded-2xl border border-[#e7e0d0] px-3 py-2 text-sm text-[#5f5a52]">
+                <span className="whitespace-nowrap">Managed by</span>
+                <select
+                  value={draft.managedById ?? ""}
+                  onChange={(event) => setDraft((prev) => ({ ...prev, managedById: event.target.value || null }))}
+                  className="w-full bg-transparent text-[#171717] outline-none"
+                >
+                  <option value="">Unassigned</option>
+                  {managerOptionsFor(draft.managedById).map((manager) => (
+                    <option key={manager.id} value={manager.id}>{manager.name}{manager.isActive ? "" : " (inactive)"}</option>
+                  ))}
+                </select>
+              </label>
               <select value={draft.leadType} onChange={(event) => setDraft((prev) => ({ ...prev, leadType: event.target.value as Lead["leadType"] }))} className="rounded-2xl border border-[#e7e0d0] px-3 py-2">
                 {['HDB Upgrader','First-Time Buyer','Investor','Resale Buyer','Seller','New Launch Buyer','Unknown'].map((type) => <option key={type} value={type}>{type}</option>)}
               </select>

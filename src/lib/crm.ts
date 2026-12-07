@@ -26,6 +26,12 @@ export interface LeadGroup {
   createdAt: string;
   updatedAt: string;
 }
+export interface LeadManager {
+  id: string;
+  name: string;
+  color?: string | null;
+  isActive: boolean;
+}
 export type LeadStage =
   | "New Lead"
   | "Attempting Contact"
@@ -64,6 +70,7 @@ export interface Lead {
   name: string;
   phone: string;
   groups: LeadGroup[];
+  managedById: string | null;
   grade: LeadGrade;
   source: LeadSource;
   campaign: string;
@@ -82,17 +89,6 @@ export interface Lead {
   queueReason?: string;
   focusSummary?: string;
   activity: ActivityEntry[];
-}
-
-export interface ScriptLibrary {
-  newLeadCall: string;
-  noAnswerWhatsApp: string;
-  reconnectCall: string;
-  reconnectWhatsApp: string;
-  appointmentSetting: string;
-  notRightTime: string;
-  personalReasonKIV: string;
-  showflatFollowUp: string;
 }
 
 export const gradeLabels: Record<LeadGrade, string> = {
@@ -154,6 +150,7 @@ export const emptyLead = {
   name: "",
   phone: "",
   groups: [] as LeadGroup[],
+  managedById: null as string | null,
   grade: "B" as LeadGrade,
   source: "Other" as LeadSource,
   campaign: "",
@@ -167,25 +164,6 @@ export const emptyLead = {
   appointmentDate: "",
   createdDate: "",
   activity: [],
-};
-
-export const scriptDefaults: ScriptLibrary = {
-  newLeadCall:
-    "Hi, this is Sarah from Live Better SG. I’m checking in on your property plans and just wanted to share a few relevant options. Is now a good time for a quick chat?",
-  noAnswerWhatsApp:
-    "Hi, it’s Sarah from Live Better SG. I tried reaching you just now. If it’s convenient, I can share a few options that may be relevant to your plans.",
-  reconnectCall:
-    "Hi, this is Sarah from Live Better SG. I’m reaching out again because the market has shifted a bit and I thought it may be useful to compare a few options with you.",
-  reconnectWhatsApp:
-    "Hi, I’m Sarah from Live Better SG. It’s been a while since we last connected, and I thought I’d share a quick update in case it’s useful for your plans.",
-  appointmentSetting:
-    "Would you be open to a 15-minute chat this week to review the options that fit your timeline?",
-  notRightTime:
-    "No worries at all. I’ll leave it here for now and check back in a bit later when it’s more suitable.",
-  personalReasonKIV:
-    "I understand. I’ll keep your details on file and reach out again later when the timing feels right.",
-  showflatFollowUp:
-    "Thanks for the visit today. I’ve noted your thoughts and can help narrow down the next best option based on your preferences.",
 };
 
 function pad(num: number) {
@@ -204,7 +182,7 @@ export function daysFromNow(days: number) {
 }
 
 export function buildDemoLeads(): Lead[] {
-  const demoLeads: Omit<Lead, "groups">[] = [
+  const demoLeads: Omit<Lead, "groups" | "managedById">[] = [
     {
       id: "demo-1",
       name: "Megan Tan",
@@ -364,7 +342,7 @@ export function buildDemoLeads(): Lead[] {
     },
   ];
 
-  return demoLeads.map((lead) => ({ ...lead, groups: [] as LeadGroup[] }));
+  return demoLeads.map((lead) => ({ ...lead, groups: [] as LeadGroup[], managedById: null }));
 }
 
 export function normalizePhone(value: string) {
@@ -509,6 +487,15 @@ export function formatDate(value?: string) {
     month: "short",
     year: "numeric",
   });
+}
+
+export const UNASSIGNED_MANAGER_FILTER = "unassigned";
+export type ManagerFilter = "All" | typeof UNASSIGNED_MANAGER_FILTER | string;
+
+export function matchesManagerFilter(lead: Lead, filter: ManagerFilter) {
+  if (filter === "All") return true;
+  if (filter === UNASSIGNED_MANAGER_FILTER) return !lead.managedById;
+  return lead.managedById === filter;
 }
 
 export function getStorageKey() {
